@@ -6421,6 +6421,123 @@ ${lienFormulaire ? `
             }
         }
 
+        // Export complet : toutes les données du tableau concernant chaque hébergeur
+        function exportCoordonneesCompletes(format) {
+            // Toutes les colonnes dont le titre correspond (en plus de celle déjà détectée)
+            const colonnes = (regex, detectee, exclure) => {
+                const liste = [];
+                headers.forEach((h, i) => {
+                    const titre = (h || '').toLowerCase();
+                    if (i === detectee || (regex.test(titre) && !(exclure && exclure.test(titre)))) liste.push(i);
+                });
+                return liste;
+            };
+
+            const champs = [
+                ['Email', colonnes(/e-?mail/, colEmail)],
+                ['Téléphone', colonnes(/t[ée]l[ée]phone|whatsapp|num[ée]ro|contact|\bt[ée]l\b|\bphone\b/, colTelephone, /e-?mail|facebook/).concat(
+                    colNumeroHebergeur !== -1 ? [colNumeroHebergeur] : [])],
+                ['Facebook', colonnes(/facebook|réseau/, colFacebook)],
+                ['Adresse', colonnes(/adresse/, colAdresse, /e-?mail/)],
+                ['Lieu', [colLieu, colLieuHebergeur]],
+                ['Pays', [colPays, colPaysHebergeur]],
+                ['Sujet de prière', [colPriere]],
+                ['À savoir sur l\'hôte', [colASavoirHote]],
+                ['Marquants', [colMarquants]],
+                ['Observations', [colObservations]],
+                ['Photos avec les hôtes', [colPhotosHotes]],
+                ['Photos des lieux', [colPhotosLieux]]
+            ];
+
+            const hotes = new Map();
+
+            sheetData.forEach(row => {
+                const nom = colNom !== -1 ? (row[colNom] || '').trim() : '';
+                if (!nom) return;
+
+                const key = nom.toLowerCase();
+                if (!hotes.has(key)) {
+                    hotes.set(key, { nom: nom, dates: new Set(), personnes: new Set(), valeurs: champs.map(() => new Set()) });
+                }
+                const hote = hotes.get(key);
+
+                // On cumule les informations de tous les séjours du même hébergeur
+                champs.forEach(([, cols], i) => {
+                    cols.forEach(c => {
+                        const v = c !== -1 ? (row[c] || '').trim() : '';
+                        if (v) hote.valeurs[i].add(v);
+                    });
+                });
+
+                const debut = colDateDebut !== -1 ? row[colDateDebut] : '';
+                const fin = colDateFin !== -1 ? row[colDateFin] : '';
+                if (debut || fin) hote.dates.add(`${debut || '?'} au ${fin || '?'}`);
+
+                const repartition = colRepartition !== -1 ? (row[colRepartition] || '') : '';
+                if (repartition.toLowerCase().includes('tout le monde')) {
+                    allHeberges.forEach(p => hote.personnes.add(p));
+                } else {
+                    [colMpihiraLehilahy, colMpitendry, colFeo1, colFeo2].forEach(c => {
+                        if (c === -1) return;
+                        (row[c] || '').split(',').forEach(p => {
+                            if (p.trim()) hote.personnes.add(p.trim());
+                        });
+                    });
+                }
+            });
+
+            const titres = ['Nom', 'Dates', 'Personnes hébergées', 'Nombre de personnes', ...champs.map(c => c[0])];
+            const lignes = Array.from(hotes.values())
+                .sort((a, b) => a.nom.localeCompare(b.nom))
+                .map(h => [
+                    h.nom,
+                    Array.from(h.dates).join(' | '),
+                    Array.from(h.personnes).sort().join(', '),
+                    String(h.personnes.size),
+                    ...h.valeurs.map(v => Array.from(v).join(' | '))
+                ]);
+
+            // Numéros en texte simple, sans accolades ni guillemets, prêts à copier
+            const colTel = titres.indexOf('Téléphone');
+            lignes.forEach(l => {
+                const numeros = l[colTel].split(/[|\/;,\n]+/)
+                    .map(n => n.replace(/[^0-9+ ]/g, '').replace(/\s+/g, ' ').trim())
+                    // Une espace dans le numéro empêche Excel de supprimer le 0 ou le +
+                    .map(n => /^\+?\d{7,}$/.test(n) ? `${n.slice(0, -7)} ${n.slice(-7, -4)} ${n.slice(-4)}`.trim() : n)
+                    .filter(n => n);
+                l[colTel] = Array.from(new Set(numeros)).join(' / ');
+            });
+
+            if (format === 'pdf') {
+                // Une fiche par hébergeur : plus lisible qu'un tableau de 16 colonnes
+                const echapper = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+                const fiches = lignes.map(l => `<table>${l.map((v, i) =>
+                    v ? `<tr><th>${titres[i]}</th><td>${titres[i] === 'Téléphone'
+                        ? v.split(' / ').map(n => `<a href="tel:${n.replace(/ /g, '')}">${n}</a>`).join(' / ')
+                        : echapper(v)}</td></tr>` : '').join('')}</table>`).join('');
+                const fenetre = window.open('', '_blank');
+                fenetre.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8">
+                    <title>Coordonnées des hébergeurs - Tournée 2026</title>
+                    <style>
+                        body { font-family: Arial, sans-serif; margin: 20px; }
+                        h1 { color: #8b0000; text-align: center; }
+                        table { width: 100%; border-collapse: collapse; margin-bottom: 20px; page-break-inside: avoid; }
+                        th { width: 25%; text-align: left; background: #f3e9e9; }
+                        th, td { border: 1px solid #ddd; padding: 6px; vertical-align: top; word-break: break-word; }
+                    </style></head><body><h1>Coordonnées des hébergeurs - Tournée 2026</h1>${fiches}</body></html>`);
+                fenetre.document.close();
+                fenetre.print();
+                return;
+            }
+
+            // CSV / Excel : séparateur ";" et marque BOM pour les accents dans Excel en français
+            const cellule = v => `"${v.replace(/"/g, '""')}"`;
+            const csv = '\uFEFF' + [titres, ...lignes.map(l => l.map(cellule))]
+                .map((l, n) => (n === 0 ? l.map(t => `"${t}"`) : l).join(';'))
+                .join('\n');
+            downloadFile(csv, 'liste_coordonnees_hebergeurs.csv', 'text/csv;charset=utf-8;');
+        }
+
         function exportData() {
             if (!selectedExportType) {
                 alert('Veuillez sélectionner un type d\'exportation');
@@ -6447,70 +6564,9 @@ ${lienFormulaire ? `
                 let content = '';
                 
                 if (selectedExportType === 1) {
-                    filename = 'liste_coordonnees_hebergeurs';
-                    
-                    const exportHeaders = ['Nom', 'Email', 'Téléphone', 'Facebook', 'Adresse', 'Lieu', 'Pays', 'Type', 'Date Début', 'Date Fin'];
-                    
-                    const uniqueHebergeurs = new Map();
-                    
-                    sheetData.forEach((row, index) => {
-                        const nom = colNom !== -1 ? row[colNom] : '';
-                        const email = colEmail !== -1 ? row[colEmail] : '';
-                        const telephone = colTelephone !== -1 ? row[colTelephone] : '';
-                        const facebook = colFacebook !== -1 ? row[colFacebook] : '';
-                        const adresse = colAdresse !== -1 ? row[colAdresse] : '';
-                        const lieu = colLieu !== -1 ? row[colLieu] : '';
-                        const pays = colPays !== -1 ? row[colPays] : '';
-                        const type = colHebergeEn !== -1 ? row[colHebergeEn] : '';
-                        const dateDebut = colDateDebut !== -1 ? row[colDateDebut] : '';
-                        const dateFin = colDateFin !== -1 ? row[colDateFin] : '';
-                        
-                        if (nom && nom.trim()) {
-                            const key = nom.trim().toLowerCase();
-                            if (!uniqueHebergeurs.has(key)) {
-                                uniqueHebergeurs.set(key, {
-                                    nom: nom.trim(),
-                                    email: email ? email.trim() : '',
-                                    telephone: telephone ? telephone.trim() : '',
-                                    facebook: facebook ? facebook.trim() : '',
-                                    adresse: adresse ? adresse.trim() : '',
-                                    lieu: lieu ? lieu.trim() : '',
-                                    pays: pays ? pays.trim() : '',
-                                    type: type ? type.trim() : '',
-                                    dates: dateDebut && dateFin ? `${dateDebut} au ${dateFin}` : ''
-                                });
-                            }
-                        }
-                    });
-                    
-                    exportData = Array.from(uniqueHebergeurs.values());
-                    
-                    if (selectedExportFormat === 'csv' || selectedExportFormat === 'excel') {
-                        let csvContent = exportHeaders.join(',') + '\n';
-                        
-                        exportData.forEach(item => {
-                            const row = [
-                                `"${item.nom}"`,
-                                `"${item.email}"`,
-                                `"${item.telephone}"`,
-                                `"${item.facebook}"`,
-                                `"${item.adresse}"`,
-                                `"${item.lieu}"`,
-                                `"${item.pays}"`,
-                                `"${item.type}"`,
-                                `"${item.dates}"`
-                            ];
-                            csvContent += row.join(',') + '\n';
-                        });
-                        
-                        content = csvContent;
-                        filename += '.csv';
-                        mimeType = 'text/csv;charset=utf-8;';
-                        
-                    } else if (selectedExportFormat === 'pdf') {
-                        createPDFExport(exportData, 'Liste avec coordonnées des hébergeurs', exportHeaders, filename);
-                        return;
-                    }
+                    exportCoordonneesCompletes(selectedExportFormat);
+                    resetExportModal();
+                    return;
                     
                 } else if (selectedExportType === 2) {
                     filename = 'liste_hebergeurs_par_pays';
